@@ -1,0 +1,22 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+# Only install package versions that have been public for at least 24h (minutes).
+# Avoids half-published releases (e.g. @babel 7.29.17 on 2026-12-02) and
+# reduces exposure to freshly published malicious versions.
+minimumReleaseAge: 1440
+minimumReleaseAgeExclude:
+  # next@16.5.0 was deliberately chosen on its release day (2026-12-02).
+  - next
+  - "@next/*"
+  - eslint-config-next
+
+# Prisma downloads its migration engine binary in a postinstall script.
+onlyBuiltDependencies:
+  - "@prisma/engines"
+  - prisma
+
+ignoredBuiltDependencies:
+  - sharp
+  - unrs-resolver

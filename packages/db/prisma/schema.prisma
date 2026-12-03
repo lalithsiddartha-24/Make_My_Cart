@@ -1,0 +1,374 @@
+// Make My Cart — database schema (Prisma 7, PostgreSQL)
+//
+// Auth: Better Auth (with anonymous + magic-link plugins). The User, Session,
+// Account and Verification fields below match what better-auth@1.7 expects
+// (checked with getAuthTables from "better-auth/db").
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────── Enums ─────────────────────────────
+
+enum Plan {
+  GUEST
+  FREE
+  PRO
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  TRIALING
+  PAST_DUE
+  CANCELED
+  INCOMPLETE
+  INCOMPLETE_EXPIRED
+  UNPAID
+  PAUSED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+enum TaskStatus {
+  QUEUED
+  RUNNING
+  PAUSED
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum BrowserProvider {
+  LOCAL
+  BROWSERBASE
+  REPLAY
+}
+
+enum BrowserSessionStatus {
+  STARTING
+  ACTIVE
+  CLOSED
+  FAILED
+}
+
+enum Retailer {
+  BESTBUY
+  EBAY
+}
+
+enum Availability {
+  IN_STOCK
+  LIMITED
+  OUT_OF_STOCK
+  UNKNOWN
+}
+
+enum SnapshotSource {
+  API
+  PAGE
+}
+
+enum RecommendationLabel {
+  BEST_OVERALL
+  BEST_BUDGET
+  BEST_FEATURES
+  BEST_VALUE
+}
+
+// ───────────────────────────── Users & billing ─────────────────────────────
+
+model User {
+  id            String   @id @default(cuid())
+  /// Anonymous guests get a generated placeholder email from Better Auth.
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  name          String
+  image         String?
+  isAnonymous   Boolean? @default(false)
+  plan          Plan     @default(FREE)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  sessions      Session[]
+  accounts      Account[]
+  subscription  Subscription?
+  preference    UserPreference?
+  conversations Conversation[]
+  tasks         AgentTask[]
+  savedProducts SavedProduct[]
+  usageRecords  UsageRecord[]
+}
+
+// ── Better Auth tables (managed by Better Auth; don't write to them directly) ──
+
+model Session {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  userId    String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// One row per sign-in method (Google, magic link credential, ...).
+model Account {
+  id                    String    @id @default(cuid())
+  accountId             String
+  providerId            String
+  userId                String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// Short-lived tokens (magic links, OAuth state).
+model Verification {
+  id         String   @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+}
+
+model Subscription {
+  id                   String             @id @default(cuid())
+  userId               String             @unique
+  stripeCustomerId     String             @unique
+  stripeSubscriptionId String?            @unique
+  stripePriceId        String?
+  status               SubscriptionStatus @default(INCOMPLETE)
+  currentPeriodEnd     DateTime?
+  cancelAtPeriodEnd    Boolean            @default(false)
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+/// Processed Stripe webhook events — makes webhook handling idempotent.
+model StripeEvent {
+  id          String   @id // Stripe event id (evt_...)
+  type        String
+  processedAt DateTime @default(now())
+}
+
+/// One row per agent task; summed per billing period for quota checks.
+model UsageRecord {
+  id              String   @id @default(cuid())
+  userId          String
+  taskId          String?  @unique
+  periodStart     DateTime // start of the quota period this usage counts toward
+  browserSeconds  Int      @default(0)
+  llmInputTokens  Int      @default(0)
+  llmOutputTokens Int      @default(0)
+  createdAt       DateTime @default(now())
+
+  user User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  task AgentTask? @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@index([userId, periodStart])
+}
+
+model UserPreference {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  defaultBudget   Decimal? @db.Decimal(10, 2)
+  currency        String   @default("USD")
+  preferredBrands String[]
+  excludedBrands  String[]
+  updatedAt       DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ───────────────────────────── Conversations & agent ─────────────────────────────
+
+model Conversation {
+  id        String   @id @default(cuid())
+  userId    String
+  title     String   @default("New search")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user     User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages Message[]
+  tasks    AgentTask[]
+
+  @@index([userId, updatedAt])
+}
+
+model Message {
+  id             String      @id @default(cuid())
+  conversationId String
+  role           MessageRole
+  content        String
+  taskId         String?
+  createdAt      DateTime    @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  task         AgentTask?   @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId, createdAt])
+}
+
+model AgentTask {
+  id             String     @id @default(cuid())
+  conversationId String
+  userId         String
+  parentTaskId   String? // follow-up tasks reuse the parent's candidates
+  status         TaskStatus @default(QUEUED)
+  prompt         String
+  /// Parsed shopping requirements; validated with zod before writing.
+  requirements   Json?
+  stepCount      Int        @default(0)
+  error          String?
+  createdAt      DateTime   @default(now())
+  startedAt      DateTime?
+  endedAt        DateTime?
+
+  conversation   Conversation    @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parentTask     AgentTask?      @relation("TaskFollowUps", fields: [parentTaskId], references: [id], onDelete: SetNull)
+  followUps      AgentTask[]     @relation("TaskFollowUps")
+  events         AgentEvent[]
+  messages       Message[]
+  browserSession BrowserSession?
+  products       TaskProduct[]
+  usageRecord    UsageRecord?
+
+  @@index([userId, createdAt])
+  @@index([status])
+}
+
+/// Every streamed agent event is persisted so clients can replay after reconnecting.
+model AgentEvent {
+  id        String   @id @default(cuid())
+  taskId    String
+  seq       Int
+  type      String
+  payload   Json
+  createdAt DateTime @default(now())
+
+  task AgentTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, seq])
+}
+
+model BrowserSession {
+  id                String               @id @default(cuid())
+  taskId            String               @unique
+  provider          BrowserProvider
+  providerSessionId String?
+  status            BrowserSessionStatus @default(STARTING)
+  startedAt         DateTime             @default(now())
+  endedAt           DateTime?
+
+  task AgentTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([status, startedAt])
+}
+
+// ───────────────────────────── Products ─────────────────────────────
+
+/// Shared product catalog (not user data). One row per retailer listing.
+model Product {
+  id                String   @id @default(cuid())
+  retailer          Retailer
+  retailerProductId String
+  name              String
+  brand             String?
+  url               String
+  imageUrl          String?
+  specs             Json?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  snapshots    ProductSnapshot[]
+  taskProducts TaskProduct[]
+  savedBy      SavedProduct[]
+
+  @@unique([retailer, retailerProductId])
+}
+
+/// Point-in-time price/rating/stock. Every displayed price comes from a snapshot.
+model ProductSnapshot {
+  id           String         @id @default(cuid())
+  productId    String
+  price        Decimal        @db.Decimal(10, 2)
+  currency     String         @default("USD")
+  rating       Decimal?       @db.Decimal(3, 2)
+  reviewCount  Int?
+  availability Availability   @default(UNKNOWN)
+  source       SnapshotSource
+  checkedAt    DateTime       @default(now())
+
+  product      Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  taskProducts TaskProduct[]
+  savedAt      SavedProduct[]
+
+  @@index([productId, checkedAt])
+}
+
+/// A product as evaluated within one task: score, label and explanation.
+model TaskProduct {
+  id             String               @id @default(cuid())
+  taskId         String
+  productId      String
+  snapshotId     String
+  score          Float
+  scoreBreakdown Json
+  label          RecommendationLabel?
+  explanation    String?
+  createdAt      DateTime             @default(now())
+
+  task     AgentTask       @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  product  Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  snapshot ProductSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Restrict)
+
+  @@unique([taskId, productId])
+  @@index([taskId, score])
+}
+
+model SavedProduct {
+  id               String   @id @default(cuid())
+  userId           String
+  productId        String
+  snapshotIdAtSave String
+  note             String?
+  createdAt        DateTime @default(now())
+
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product        Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  snapshotAtSave ProductSnapshot @relation(fields: [snapshotIdAtSave], references: [id], onDelete: Restrict)
+
+  @@unique([userId, productId])
+  @@index([userId, createdAt])
+}
